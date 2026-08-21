@@ -1,11 +1,14 @@
 
 import os
+import importlib.util
+import ipaddress
 import queue
 import random
 import socket
 import struct
 import threading
 import time
+import traceback
 import urllib3
 import xml.sax.saxutils as saxutils
 from datetime import datetime
@@ -23,6 +26,19 @@ from endpoints import MODULE_LOG_DIR, connect_endpoint_ipc
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 BASE_DIR = Path(__file__).resolve().parent
+
+
+def _load_audio_codec():
+    module_path = BASE_DIR / "audio_codec.py"
+    spec = importlib.util.spec_from_file_location(f"{__name__}_audio_codec", module_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+audio_codec = _load_audio_codec()
+EndpointPcmToCodecs = audio_codec.EndpointPcmToCodecs
+normalize_codec = audio_codec.normalize_codec
 ENV_PATH = BASE_DIR.parent.parent / ".env"
 load_dotenv(ENV_PATH)
 
@@ -33,7 +49,8 @@ DB_NAME = os.getenv("DB_NAME")
 DEBUG = os.getenv("DEBUG", "").strip().lower() == "true"
 LOG_FILE = MODULE_LOG_DIR / "polycom" / "module.log"
 
-FRAME_SIZE = 160
+FRAME_SIZE = audio_codec.RTP_SAMPLES_PER_FRAME
+FRAME_INTERVAL = audio_codec.PTT_FRAME_MS / 1000.0
 ALERT_PACKETS = 31
 END_PACKETS = 12
 ALERT_INTERVAL = 0.03
@@ -41,9 +58,16 @@ END_DELAY = 0.05
 STREAM_IDLE_TIMEOUT = 3.0
 CALLER_ID_MAX = 13
 CODEC_G711U = 0x00
+CODEC_G722 = 0x09
+CODEC_G726QI = 0xFD
+DEFAULT_PTT_CODEC = audio_codec.DEFAULT_CODEC
+CODEC_TYPES = {
+    audio_codec.CODEC_G711MU: CODEC_G711U,
+    audio_codec.CODEC_G722: CODEC_G722,
+    audio_codec.CODEC_G726QI: CODEC_G726QI,
+}
 PUSH_AFTER_AUDIO_DELAY = float(os.getenv("POLYCOM_PUSH_AFTER_AUDIO_DELAY", "0.6"))
 PRE_AUDIO_GRACE_SECONDS = 6.0
-SILENCE_FRAME = b"\xff" * FRAME_SIZE
 
 active_streams = {}
 streams_lock = threading.Lock()
@@ -65,6 +89,17 @@ def debug_log(message):
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     with open(LOG_FILE, "a", encoding="utf-8") as handle:
         handle.write(f"[{timestamp}] {message}\n")
+
+
+def error_log(message):
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{timestamp}] ERROR {message}\n"
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as handle:
+            handle.write(line)
+    except OSError:
+        print(line, end="")
 
 
 def db():
@@ -128,10 +163,18 @@ def build_end_packet(channel, host_id, caller_id):
     return build_common_header(0xFF, channel, host_id, caller_id)
 
 
-def build_transmit_packet(channel, host_id, caller_id, sample_count, current_frame, previous_frame=None):
+def build_transmit_packet(
+    channel,
+    host_id,
+    caller_id,
+    sample_count,
+    current_frame,
+    previous_frame=None,
+    codec_type=CODEC_G711U,
+):
     payload = bytearray()
     payload.extend(build_common_header(0x10, channel, host_id, caller_id))
-    payload.extend(struct.pack("!BBI", CODEC_G711U, 0x00, sample_count))
+    payload.extend(struct.pack("!BBI", codec_type, 0x00, sample_count))
     if previous_frame is not None:
         payload.extend(previous_frame)
     payload.extend(current_frame)
@@ -199,7 +242,7 @@ def fetch_ptt_targets(target_info):
         with conn.cursor() as cur:
             if target_info["all"]:
                 cur.execute(
-                    "SELECT id, ip, port, `group`, name "
+                    "SELECT id AS endpoint_id, ip, port, `group`, name, codec "
                     "FROM `endpoints-output-polycom-ptt` "
                     "WHERE ip IS NOT NULL AND ip <> '' AND port IS NOT NULL AND `group` IS NOT NULL"
                 )
@@ -207,7 +250,7 @@ def fetch_ptt_targets(target_info):
             elif target_info["ptt_ids"]:
                 placeholders = ",".join(["%s"] * len(target_info["ptt_ids"]))
                 cur.execute(
-                    f"SELECT id, ip, port, `group`, name "
+                    f"SELECT id AS endpoint_id, ip, port, `group`, name, codec "
                     f"FROM `endpoints-output-polycom-ptt` "
                     f"WHERE id IN ({placeholders})",
                     tuple(target_info["ptt_ids"]),
@@ -227,11 +270,12 @@ def fetch_ptt_targets(target_info):
         try:
             targets.append(
                 {
-                    "id": str(row.get("id")),
+                    "id": str(row.get("endpoint_id")),
                     "ip": str(ip),
                     "port": int(port),
                     "channel": int(channel),
                     "name": row.get("name") or "",
+                    "codec": normalize_codec(row.get("codec") or DEFAULT_PTT_CODEC),
                 }
             )
         except (TypeError, ValueError):
@@ -306,18 +350,40 @@ def build_direct_push_xml(page_title, short_message, long_message, bg_color, pri
     )
 
 
-def local_ip_for_target(target_ip):
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def url_host(address):
+    value = str(address or "").strip()
     try:
-        sock.connect((target_ip, 9))
-        return sock.getsockname()[0]
+        parsed = ipaddress.ip_address(value)
+    except ValueError:
+        return value
+    if parsed.version == 6:
+        return f"[{str(parsed).replace('%', '%25')}]"
+    return str(parsed)
+
+
+def local_ip_for_target(target_address):
+    try:
+        candidates = socket.getaddrinfo(
+            target_address,
+            9,
+            family=socket.AF_UNSPEC,
+            type=socket.SOCK_DGRAM,
+        )
     except OSError:
+        candidates = []
+    for family, sock_type, protocol, _, sockaddr in candidates:
+        sock = socket.socket(family, sock_type, protocol)
         try:
-            return socket.gethostbyname(socket.gethostname())
+            sock.connect(sockaddr)
+            return sock.getsockname()[0]
         except OSError:
-            return "127.0.0.1"
-    finally:
-        sock.close()
+            pass
+        finally:
+            sock.close()
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except OSError:
+        return "127.0.0.1"
 
 
 def build_icon_url(device_ip, icon_name):
@@ -325,7 +391,7 @@ def build_icon_url(device_ip, icon_name):
         return None
     local_ip = local_ip_for_target(device_ip)
     port = os.getenv("POLYCOM_ICON_PORT_ACTIVE") or os.getenv("POLYCOM_ICON_PORT") or "16976"
-    return f"http://{local_ip}:{port}/icon?name={quote(str(icon_name))}"
+    return f"http://{url_host(local_ip)}:{port}/icon?name={quote(str(icon_name))}"
 
 
 def build_push_xml_for_device(device, page_title, short_message, long_message, bg_color, icon_name, priority="Critical"):
@@ -360,7 +426,7 @@ def push_to_device(device, xml_data, verify=False):
         return False
     try:
         response = requests.post(
-            f"https://{ip}/push",
+            f"https://{url_host(ip)}/push",
             data=xml_data.encode("utf-8"),
             headers={"Content-Type": "application/xml"},
             auth=HTTPDigestAuth(username, password),
@@ -402,7 +468,7 @@ def send_udp_packet(packet, ip, port):
         debug_log(f"send_udp_packet failed ip={ip} port={port} error={exc}")
 
 
-def stream_sender(stream_id):
+def _stream_sender(stream_id):
     with streams_lock:
         stream = active_streams.get(stream_id)
         if stream is None:
@@ -413,9 +479,14 @@ def stream_sender(stream_id):
         audio_queue = stream["queue"]
     debug_log(
         f"stream_sender start stream={stream_id} "
-        f"destinations={[(dest['id'], dest['ip'], dest['port'], dest['channel']) for dest in destinations]}"
+        f"destinations={[(dest['id'], dest['ip'], dest['port'], dest['channel'], dest['codec']) for dest in destinations]}"
     )
     for _ in range(ALERT_PACKETS):
+        with streams_lock:
+            stream = active_streams.get(stream_id)
+            if stream is None:
+                return
+            destinations = list(stream["destinations"])
         for destination in destinations:
             send_udp_packet(
                 build_alert_packet(destination["channel"], host_id, caller_id),
@@ -423,8 +494,9 @@ def stream_sender(stream_id):
                 destination["port"],
             )
         time.sleep(ALERT_INTERVAL)
-    previous_frame = None
+    previous_frames = {}
     sample_count = 0
+    next_packet_time = time.perf_counter()
     while True:
         with streams_lock:
             stream = active_streams.get(stream_id)
@@ -436,28 +508,64 @@ def stream_sender(stream_id):
             received_audio = stream.get("received_audio", False)
             pre_audio_until = stream.get("pre_audio_until", 0)
         try:
-            frame = queue_ref.get(timeout=0.1)
+            frame_set = queue_ref.get(timeout=FRAME_INTERVAL)
         except queue.Empty:
+            with streams_lock:
+                stream = active_streams.get(stream_id)
+                if stream is None:
+                    return
+                last_seen = stream["last_seen"]
+                received_audio = stream.get("received_audio", False)
+                pre_audio_until = stream.get("pre_audio_until", 0)
+                if not received_audio and time.time() < pre_audio_until:
+                    silence_frames = stream["audio_converter"].feed_silence()
+                    for extra_frame_set in silence_frames[1:]:
+                        stream["queue"].put(extra_frame_set)
+                else:
+                    silence_frames = []
             if not received_audio and time.time() < pre_audio_until:
-                frame = SILENCE_FRAME
+                if not silence_frames:
+                    continue
+                frame_set = silence_frames[0]
             else:
                 if time.time() - last_seen > STREAM_IDLE_TIMEOUT:
                     break
                 continue
-        if frame is None:
+        if frame_set is None:
             break
+        now = time.perf_counter()
+        delay = next_packet_time - now
+        if delay > 0:
+            time.sleep(delay)
+        elif -delay > FRAME_INTERVAL * 4:
+            # Never dump a queued backlog at line speed. Reset the pacing
+            # clock after a scheduling stall and continue in real time.
+            next_packet_time = now
+        sent = False
         for destination in destinations:
+            codec = destination["codec"]
+            frame = frame_set.get(codec)
+            if frame is None:
+                debug_log(
+                    f"stream_sender missing codec frame stream={stream_id} "
+                    f"destination={destination['id']} codec={codec}"
+                )
+                continue
             packet = build_transmit_packet(
                 destination["channel"],
                 host_id,
                 caller_id,
                 sample_count,
                 frame,
-                previous_frame,
+                previous_frames.get(codec),
+                CODEC_TYPES[codec],
             )
             send_udp_packet(packet, destination["ip"], destination["port"])
-        previous_frame = frame
-        sample_count = (sample_count + FRAME_SIZE) % 4294967296
+            previous_frames[codec] = frame
+            sent = True
+        if sent:
+            sample_count = (sample_count + FRAME_SIZE) % 4294967296
+            next_packet_time += FRAME_INTERVAL
     time.sleep(END_DELAY)
     for _ in range(END_PACKETS):
         for destination in destinations:
@@ -472,19 +580,42 @@ def stream_sender(stream_id):
     debug_log(f"stream_sender end stream={stream_id} sample_count={sample_count}")
 
 
+def stream_sender(stream_id):
+    try:
+        _stream_sender(stream_id)
+    except Exception as exc:
+        error_log(
+            f"stream_sender crashed stream={stream_id} "
+            f"error={exc.__class__.__name__}: {exc}\n{traceback.format_exc()}"
+        )
+        with streams_lock:
+            active_streams.pop(stream_id, None)
+
+
 def ensure_stream(stream_id, message_name, ptt_targets):
     with streams_lock:
         stream = active_streams.get(stream_id)
         if stream is not None:
             stream["last_seen"] = time.time()
-            stream["destinations"] = list(ptt_targets)
+            destinations = {target["id"]: target for target in stream["destinations"]}
+            destinations.update({target["id"]: target for target in ptt_targets})
+            stream["destinations"] = list(destinations.values())
+            codecs = tuple(dict.fromkeys(target["codec"] for target in stream["destinations"]))
+            if (
+                not stream.get("received_audio")
+                and stream["queue"].empty()
+                and set(codecs) != set(stream["audio_converter"].codecs)
+            ):
+                stream["audio_converter"] = EndpointPcmToCodecs(codecs)
             debug_log(f"ensure_stream existing stream={stream_id}")
             return stream
         seed_value = ptt_targets[0]["id"] if ptt_targets else message_name
         caller_id = normalize_caller_id(message_name or "OpenPaging")
         host_id = derive_host_id(seed_value)
+        codecs = tuple(dict.fromkeys(target["codec"] for target in ptt_targets))
         stream = {
             "queue": queue.Queue(),
+            "audio_converter": EndpointPcmToCodecs(codecs),
             "last_seen": time.time(),
             "host_id": host_id,
             "caller_id": caller_id,
@@ -495,7 +626,7 @@ def ensure_stream(stream_id, message_name, ptt_targets):
         active_streams[stream_id] = stream
     debug_log(
         f"ensure_stream created stream={stream_id} caller={message_name} "
-        f"ptt_targets={[(dest['id'], dest['ip'], dest['port'], dest['channel']) for dest in ptt_targets]}"
+        f"ptt_targets={[(dest['id'], dest['ip'], dest['port'], dest['channel'], dest['codec']) for dest in ptt_targets]}"
     )
     threading.Thread(target=stream_sender, args=(stream_id,), daemon=True).start()
     return stream
@@ -529,7 +660,7 @@ def handle_dispatch(action, stream_id, message_id, targets):
     name = message.get("name", "")
     longmessage = message.get("longmessage", "")
     debug_log(
-        f"ptt_targets={[(dest['id'], dest['ip'], dest['port'], dest['channel']) for dest in ptt_targets]} "
+        f"ptt_targets={[(dest['id'], dest['ip'], dest['port'], dest['channel'], dest['codec']) for dest in ptt_targets]} "
         f"push_targets={[(device.get('ipv4'), device.get('status')) for device in push_targets]} "
         f"msg_type={msg_type}"
     )
@@ -571,13 +702,9 @@ def receive_audio(chunk, stream_id):
         stream["last_seen"] = time.time()
         stream["received_audio"] = True
         queue_ref = stream["queue"]
-    offset = 0
-    while offset < len(chunk):
-        frame = chunk[offset:offset + FRAME_SIZE]
-        if len(frame) < FRAME_SIZE:
-            frame = frame.ljust(FRAME_SIZE, b"\xff")
+        frames = stream["audio_converter"].feed(chunk)
+    for frame in frames:
         queue_ref.put(frame)
-        offset += FRAME_SIZE
     debug_log(f"receive_audio stream={stream_id} bytes={len(chunk)}")
 
 
@@ -589,5 +716,8 @@ def end_stream(stream_id):
             return
         stream["last_seen"] = 0
         queue_ref = stream["queue"]
+        frames = stream["audio_converter"].flush()
+    for frame in frames:
+        queue_ref.put(frame)
     queue_ref.put(None)
     debug_log(f"end_stream stream={stream_id}")

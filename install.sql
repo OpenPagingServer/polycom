@@ -1,5 +1,5 @@
 CREATE TABLE IF NOT EXISTS `endpoints-output-polycom-push` (
-  `ipv4` VARCHAR(45) NOT NULL,
+  `ipv4` VARCHAR(255) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL,
   `status` ENUM('New', 'Unchecked', 'Offline', 'Online') NOT NULL DEFAULT 'Unchecked',
   `username` VARCHAR(255) NOT NULL DEFAULT '',
   `password` VARCHAR(255) NOT NULL DEFAULT '',
@@ -13,5 +13,6 @@ CREATE TABLE IF NOT EXISTS `endpoints-output-polycom-ptt` (
   `ip` VARCHAR(45) NOT NULL DEFAULT '',
   `port` INT NOT NULL DEFAULT 0,
   `group` INT NOT NULL DEFAULT 1,
+  `codec` ENUM('G.711Mu', 'G.726QI', 'G.722') NOT NULL DEFAULT 'G.722',
   PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;

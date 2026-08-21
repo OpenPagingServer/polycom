@@ -1,6 +1,7 @@
 
 import mimetypes
 import os
+import socket
 import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +18,7 @@ ALLOWED_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 server = None
 thread = None
 active_port = None
+NULL_LIKE_VALUES = ("", "none", "null", "undefined")
 
 
 def debug_log(message):
@@ -104,15 +106,39 @@ class Handler(BaseHTTPRequestHandler):
         return
 
 
+class DualStackThreadingHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        super().server_bind()
+
+
+def configured_port(value, default=16976):
+    raw = "" if value is None else str(value).strip()
+    if raw.lower() in NULL_LIKE_VALUES:
+        return default
+    try:
+        port = int(raw, 10)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("POLYCOM_ICON_PORT must be a whole number.") from exc
+    if port < 1 or port > 65535:
+        raise ValueError("POLYCOM_ICON_PORT must be between 1 and 65535.")
+    return port
+
+
 def start():
     global server, thread, active_port
     if server is not None:
         return active_port
-    preferred = int(os.getenv("POLYCOM_ICON_PORT", "16976"))
+    preferred = configured_port(os.getenv("POLYCOM_ICON_PORT"))
     last_error = None
     for port in range(preferred, preferred + 20):
         try:
-            candidate = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+            try:
+                candidate = DualStackThreadingHTTPServer(("::", port), Handler)
+            except (OSError, AttributeError):
+                candidate = ThreadingHTTPServer(("0.0.0.0", port), Handler)
             server = candidate
             active_port = port
             os.environ["POLYCOM_ICON_PORT_ACTIVE"] = str(port)

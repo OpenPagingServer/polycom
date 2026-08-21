@@ -62,6 +62,8 @@ core = None
 running = False
 thread = None
 INTERVAL = 60
+schema_ready = False
+schema_lock = threading.Lock()
 
 def init(core_obj):
     global core, running, thread
@@ -132,7 +134,14 @@ def enum_values_from_type(column_type):
     return re.findall(r"'((?:[^'\\\\]|\\\\.)*)'", str(column_type or ""))
 
 
-def ensure_enum_column(cur, table, column, values, default):
+def ensure_enum_column(
+    cur,
+    table,
+    column,
+    values,
+    default,
+    migrate_existing_on_default_change=False,
+):
     definitions = table_column_defs(cur, table)
     column_def = definitions.get(column)
     if column_def is None:
@@ -150,7 +159,16 @@ def ensure_enum_column(cur, table, column, values, default):
         tuple([default, *values]),
     )
     current_values = enum_values_from_type(column_def.get("Type", ""))
-    if current_values == list(values) and str(column_def.get("Default")) == str(default):
+    default_changed = str(column_def.get("Default")) != str(default)
+    if migrate_existing_on_default_change and default_changed:
+        # Change legacy rows once, before installing the new database default.
+        # Future explicit non-default selections are preserved because this no
+        # longer runs after the column default matches.
+        cur.execute(
+            f"UPDATE `{table}` SET `{column}`=%s",
+            (default,),
+        )
+    if current_values == list(values) and not default_changed:
         return
     enum_sql = ",".join(f"'{value}'" for value in values)
     cur.execute(
@@ -159,7 +177,100 @@ def ensure_enum_column(cur, table, column, values, default):
     )
 
 
+def column_definition(definitions, name):
+    wanted = str(name).lower()
+    for key, value in definitions.items():
+        if str(key).lower() == wanted:
+            return value
+    return None
+
+
+def database_integer(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def ensure_ptt_identity_column(cur):
+    table = "endpoints-output-polycom-ptt"
+    definitions = table_column_defs(cur, table)
+    id_column = column_definition(definitions, "id")
+    if id_column is None:
+        cur.execute(
+            f"ALTER TABLE `{table}` ADD COLUMN `id` "
+            "INT NOT NULL AUTO_INCREMENT UNIQUE FIRST"
+        )
+        return
+    id_type = str(id_column.get("Type", "")).lower()
+    if (
+        id_type.startswith("int")
+        and str(id_column.get("Null", "")).upper() == "NO"
+        and str(id_column.get("Key", "")).upper() in {"PRI", "UNI"}
+        and "auto_increment" in str(id_column.get("Extra", "")).lower()
+    ):
+        return
+
+    cur.execute(
+        f"SELECT COALESCE(MAX(CASE WHEN `id` > 0 THEN `id` ELSE 0 END),0) AS max_id "
+        f"FROM `{table}`"
+    )
+    next_id = database_integer((cur.fetchone() or {}).get("max_id"), 0)
+
+    while True:
+        next_id += 1
+        updated = cur.execute(
+            f"UPDATE `{table}` SET `id`=%s "
+            "WHERE `id` IS NULL OR `id` < 1 LIMIT 1",
+            (next_id,),
+        )
+        if not updated:
+            next_id -= 1
+            break
+
+    cur.execute(
+        f"SELECT `id`, COUNT(*) AS row_count FROM `{table}` "
+        "GROUP BY `id` HAVING COUNT(*) > 1"
+    )
+    for duplicate in cur.fetchall():
+        duplicate_id = duplicate.get("id")
+        duplicate_count = database_integer(duplicate.get("row_count"), 1)
+        for _ in range(max(0, duplicate_count - 1)):
+            next_id += 1
+            cur.execute(
+                f"UPDATE `{table}` SET `id`=%s WHERE `id`=%s LIMIT 1",
+                (next_id, duplicate_id),
+            )
+
+    cur.execute(f"SHOW INDEX FROM `{table}`")
+    has_unique_id = any(
+        str(row.get("Column_name", "")).lower() == "id"
+        and database_integer(row.get("Non_unique"), 1) == 0
+        for row in cur.fetchall()
+    )
+    if not has_unique_id:
+        cur.execute(
+            f"ALTER TABLE `{table}` ADD UNIQUE INDEX `polycom_ptt_endpoint_id_uq` (`id`)"
+        )
+    if (
+        not id_type.startswith("int")
+        or str(id_column.get("Null", "")).upper() != "NO"
+        or "auto_increment" not in str(id_column.get("Extra", "")).lower()
+    ):
+        cur.execute(
+            f"ALTER TABLE `{table}` MODIFY COLUMN `id` INT NOT NULL AUTO_INCREMENT"
+        )
+
+
 def ensure_polycom_endpoint_schema(cur):
+    ensure_ptt_identity_column(cur)
+    definitions = table_column_defs(cur, "endpoints-output-polycom-push")
+    push_address = definitions.get("ipv4")
+    if push_address and str(push_address.get("Type", "")).lower() != "varchar(255)":
+        cur.execute(
+            "ALTER TABLE `endpoints-output-polycom-push` MODIFY COLUMN `ipv4` "
+            "VARCHAR(255) CHARACTER SET ascii COLLATE ascii_general_ci NOT NULL"
+        )
     ensure_enum_column(
         cur,
         "endpoints-output-polycom-push",
@@ -167,27 +278,42 @@ def ensure_polycom_endpoint_schema(cur):
         ("New", "Unchecked", "Offline", "Online"),
         "Unchecked",
     )
+    ensure_enum_column(
+        cur,
+        "endpoints-output-polycom-ptt",
+        "codec",
+        ("G.711Mu", "G.726QI", "G.722"),
+        "G.722",
+        migrate_existing_on_default_change=True,
+    )
 
 
 def ensure_database_schema():
-    schema_path = BASE_DIR / "install.sql"
-    if not schema_path.exists():
-        log(f"polycom schema file missing: {schema_path}")
+    global schema_ready
+    if schema_ready:
         return
-    statements = split_sql_statements(schema_path.read_text(encoding="utf-8"))
-    if not statements:
-        return
-    conn = db()
-    try:
-        with conn.cursor() as cur:
-            for statement in statements:
-                cur.execute(statement)
-        with conn.cursor(pymysql.cursors.DictCursor) as cur:
-            ensure_polycom_endpoint_schema(cur)
-        conn.commit()
-        log(f"polycom database schema checked statements={len(statements)}")
-    finally:
-        conn.close()
+    with schema_lock:
+        if schema_ready:
+            return
+        schema_path = BASE_DIR / "install.sql"
+        if not schema_path.exists():
+            log(f"polycom schema file missing: {schema_path}")
+            return
+        statements = split_sql_statements(schema_path.read_text(encoding="utf-8"))
+        if not statements:
+            return
+        conn = db()
+        try:
+            with conn.cursor() as cur:
+                for statement in statements:
+                    cur.execute(statement)
+            with conn.cursor(pymysql.cursors.DictCursor) as cur:
+                ensure_polycom_endpoint_schema(cur)
+            conn.commit()
+            schema_ready = True
+            log(f"polycom database schema checked statements={len(statements)}")
+        finally:
+            conn.close()
 
 
 def fetch_endpoints():
@@ -213,25 +339,28 @@ def update_status(ipv4, status):
 
 
 def get_endpoint_status():
+    ensure_database_schema()
     endpoints = []
     conn = db()
     try:
         with conn.cursor(pymysql.cursors.DictCursor) as cur:
             try:
                 cur.execute(
-                    "SELECT id, name, ip, port, `group` "
+                    "SELECT id AS endpoint_id, name, ip, port, `group`, codec "
                     "FROM `endpoints-output-polycom-ptt` "
                     "ORDER BY name ASC, id ASC"
                 )
                 for row in cur.fetchall():
+                    endpoint_id = row.get("endpoint_id")
                     endpoints.append(
                         {
-                            "id": f"ptt-{row.get('id')}",
-                            "name": row.get("name") or f"PTT {row.get('id')}",
+                            "id": f"ptt-{endpoint_id}",
+                            "name": row.get("name") or f"PTT {endpoint_id}",
                             "address": row.get("ip") or "",
                             "model": "Polycom",
                             "status": "Configured",
                             "type": "PTT Group",
+                            "codec": row.get("codec") or "G.722",
                             "direction": "Output",
                             "bell_capable": True,
                             "capabilities": ["bells"],
