@@ -49,6 +49,7 @@ def load_icon_server():
 
 
 icon_server = load_icon_server()
+message_send.register_message_image = icon_server.register_message_image
 
 ENV_PATH = BASE_DIR.parent.parent / ".env"
 load_dotenv(ENV_PATH)
@@ -344,30 +345,32 @@ def get_endpoint_status():
     conn = db()
     try:
         with conn.cursor(pymysql.cursors.DictCursor) as cur:
-            try:
-                cur.execute(
-                    "SELECT id AS endpoint_id, name, ip, port, `group`, codec "
-                    "FROM `endpoints-output-polycom-ptt` "
-                    "ORDER BY name ASC, id ASC"
-                )
-                for row in cur.fetchall():
-                    endpoint_id = row.get("endpoint_id")
-                    endpoints.append(
-                        {
-                            "id": f"ptt-{endpoint_id}",
-                            "name": row.get("name") or f"PTT {endpoint_id}",
-                            "address": row.get("ip") or "",
-                            "model": "Polycom",
-                            "status": "Configured",
-                            "type": "PTT Group",
-                            "codec": row.get("codec") or "G.722",
-                            "direction": "Output",
-                            "bell_capable": True,
-                            "capabilities": ["bells"],
-                        }
+            for mode, (table, _) in message_send.MULTICAST_MODES.items():
+                label = "Group Paging" if mode == "paging" else "PTT Group"
+                try:
+                    cur.execute(
+                        "SELECT id AS endpoint_id, name, ip, port, `group`, codec "
+                        f"FROM `{table}` "
+                        "ORDER BY name ASC, id ASC"
                     )
-            except pymysql.MySQLError as exc:
-                log(f"polycom ptt endpoint status error: {exc}")
+                    for row in cur.fetchall():
+                        endpoint_id = row.get("endpoint_id")
+                        endpoints.append(
+                            {
+                                "id": f"{mode}-{endpoint_id}",
+                                "name": row.get("name") or f"{label} {endpoint_id}",
+                                "address": row.get("ip") or "",
+                                "model": "Polycom",
+                                "status": "Configured",
+                                "type": label,
+                                "codec": row.get("codec") or "G.722",
+                                "direction": "Output",
+                                "bell_capable": True,
+                                "capabilities": ["bells"],
+                            }
+                        )
+                except pymysql.MySQLError as exc:
+                    log(f"polycom {mode} endpoint status error: {exc}")
 
             try:
                 cur.execute(
@@ -452,7 +455,7 @@ def handle_dispatch(action, stream_id, msg_id, targets, metadata=None):
     if action == "prepare_livepage":
         page_handler.handle_dispatch(action, stream_id, msg_id, targets, metadata)
         return
-    message_send.handle_dispatch(action, stream_id, msg_id, targets)
+    message_send.handle_dispatch(action, stream_id, msg_id, targets, metadata)
 
 def receive_audio(chunk, stream_id):
     message_send.receive_audio(chunk, stream_id)

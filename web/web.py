@@ -3,7 +3,15 @@ import ipaddress
 
 
 PUSH_TABLE = "endpoints-output-polycom-push"
+SETTINGS_TABLE = "endpoints-modulesettings-polycom"
+MESSAGE_INFO_OPTIONS = {
+    "messageinfo-enabled": "Message Info Enabled",
+    "messageinfo-showsender": "Show Sender on Info Page",
+    "messageinfo-productname": "Show Product Name on Info Page",
+}
 PTT_TABLE = "endpoints-output-polycom-ptt"
+MULTICAST_TABLES = {"ptt": PTT_TABLE, "paging": "endpoints-output-polycom-paging"}
+GROUP_LABELS = {"ptt": "PTT Channel", "paging": "Paging Group"}
 DEFAULT_PTT_CODEC = "G.722"
 PTT_CODECS = ("G.711Mu", "G.726QI", "G.722")
 NULL_LIKE_VALUES = ("", "none", "null", "undefined")
@@ -60,11 +68,16 @@ def forms():
     return {
         "push": {
             "label": "Polycom Push",
-            "description": "Polycom VVX push message endpoint.",
+            "description": "Send visual messages a Polycom Push Messages.",
         },
         "ptt": {
             "label": "Polycom PTT",
-            "description": "Polycom multicast PTT group.",
+            "description": "Polycom multicast push-to-talk channel.",
+            "advanced": True,
+        },
+        "paging": {
+            "label": "Polycom Group Paging",
+            "description": "Send audio using the Polycom multicast paging protocol",
         },
     }
 
@@ -167,17 +180,18 @@ def ensure_schema(conn_factory):
                 "PRIMARY KEY (`ipv4`), KEY `status_idx` (`status`)"
                 ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci"
             )
-            cur.execute(
-                f"CREATE TABLE IF NOT EXISTS `{PTT_TABLE}` ("
-                "`id` INT NOT NULL AUTO_INCREMENT, "
-                "`name` VARCHAR(100) NOT NULL DEFAULT '', "
-                "`ip` VARCHAR(45) NOT NULL DEFAULT '', "
-                "`port` INT NOT NULL DEFAULT 0, "
-                "`group` INT NOT NULL DEFAULT 1, "
-                "`codec` ENUM('G.711Mu','G.726QI','G.722') NOT NULL DEFAULT 'G.722', "
-                "PRIMARY KEY (`id`)"
-                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci"
-            )
+            for table in MULTICAST_TABLES.values():
+                cur.execute(
+                    f"CREATE TABLE IF NOT EXISTS `{table}` ("
+                    "`id` INT NOT NULL AUTO_INCREMENT, "
+                    "`name` VARCHAR(100) NOT NULL DEFAULT '', "
+                    "`ip` VARCHAR(45) NOT NULL DEFAULT '', "
+                    "`port` INT NOT NULL DEFAULT 0, "
+                    "`group` INT NOT NULL DEFAULT 1, "
+                    "`codec` ENUM('G.711Mu','G.726QI','G.722') NOT NULL DEFAULT 'G.722', "
+                    "PRIMARY KEY (`id`)"
+                    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci"
+                )
             ensure_ptt_identity(cur)
             cur.execute(f"SHOW COLUMNS FROM `{PUSH_TABLE}` LIKE 'ipv4'")
             push_address_column = cur.fetchone()
@@ -246,13 +260,15 @@ def execute(conn_factory, sql, params=()):
 
 def module_body(content):
     return (
-        "<style>body{font-family:Tahoma,sans-serif;margin:0;padding:18px;color:#202124;background:#fff}.grid{display:grid;gap:12px}.row{display:grid;gap:6px}"
+        "<style>:root{--accent:#b54708;--accent-text:#fff;accent-color:var(--accent)}"
+        "body{font-family:Tahoma,sans-serif;margin:0;padding:18px;color:#202124;background:#fff}.grid{display:grid;gap:12px}.row{display:grid;gap:6px}"
         "label{font-weight:500}.check{display:flex;align-items:center;gap:8px;font-weight:400}"
-        ".control{padding:10px;border:1px solid #ddd;border-radius:4px;font:inherit}.button,button{background:#1976D2;color:#fff;border:0;border-radius:4px;padding:10px 14px;font:inherit;cursor:pointer}"
-        ".danger{background:#c62828}.success{background:#e8f5e9;border:1px solid #a5d6a7;color:#1b5e20;padding:10px;border-radius:6px;margin-bottom:12px}"
+        ".control{padding:10px;border:1px solid #ddd;border-radius:4px;font:inherit}.button,button{background:var(--accent);color:var(--accent-text);border:0;border-radius:4px;padding:10px 14px;font:inherit;cursor:pointer}"
+        ":focus-visible{outline:2px solid var(--accent);outline-offset:2px}"
+        ".success{background:#e8f5e9;border:1px solid #a5d6a7;color:#1b5e20;padding:10px;border-radius:6px;margin-bottom:12px}"
         ".error{background:#ffebee;border:1px solid #ef9a9a;color:#b71c1c;padding:10px;border-radius:6px;margin-bottom:12px}"
         ".warn{background:#fff8e1;border:1px solid #ffe082;color:#5d4037;padding:12px;border-radius:6px;margin-bottom:12px}.meta{color:#5f6368;margin:0 0 14px}"
-        "@media(prefers-color-scheme:dark){body{background:#1e1e1e;color:#e0e0e0}.control{background:#171717;border-color:#333;color:#eee}.button,button{background:#BB86FC;color:#000}.meta{color:#aaa}.warn{background:#352b10;border-color:#66511a;color:#ffe2a8}}</style>"
+        "@media(prefers-color-scheme:dark){:root{--accent:#ff9a4d;--accent-text:#000}body{background:#1e1e1e;color:#e0e0e0}.control{background:#171717;border-color:#333;color:#eee}.meta{color:#aaa}.warn{background:#352b10;border-color:#66511a;color:#ffe2a8}}</style>"
         + content
     )
 
@@ -264,6 +280,60 @@ def alert(message, error):
     if error:
         out += f'<div class="error">{h(error)}</div>'
     return out
+
+
+def render_settings(request, conn_factory, page, user):
+    values = dict.fromkeys(MESSAGE_INFO_OPTIONS, "1")
+    message = error = ""
+    conn = conn_factory()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"CREATE TABLE IF NOT EXISTS `{SETTINGS_TABLE}` ("
+                "`parameter` VARCHAR(64) NOT NULL PRIMARY KEY, `value` VARCHAR(255) NOT NULL DEFAULT ''"
+                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci"
+            )
+            cur.execute(f"SELECT parameter, value FROM `{SETTINGS_TABLE}`")
+            for row in cur.fetchall():
+                if row["parameter"] in values:
+                    values[row["parameter"]] = row["value"]
+            if request.method == "POST":
+                enabled = request.form.get("messageinfo-enabled") == "1"
+                submitted = {
+                    key: "1" if enabled and request.form.get(key) == "1" else "0"
+                    for key in MESSAGE_INFO_OPTIONS
+                }
+                cur.executemany(
+                    f"INSERT INTO `{SETTINGS_TABLE}` (parameter, value) VALUES (%s, %s) "
+                    "ON DUPLICATE KEY UPDATE value=VALUES(value)",
+                    tuple(submitted.items()),
+                )
+                conn.commit()
+                values = submitted
+                message = "Polycom module settings saved."
+    except Exception as exc:
+        error = str(exc)
+    finally:
+        conn.close()
+
+    options = [
+        f"<label class='check'><input type='checkbox' name='{key}' value='1'"
+        f"{' checked' if values[key] == '1' else ''}> {label}</label>"
+        for key, label in MESSAGE_INFO_OPTIONS.items()
+    ]
+    body = (
+        "<style>.message-info-options[hidden]{display:none}</style>"
+        f"{alert(message, error)}<form method='post' class='grid'>"
+        f"{options[0]}<div class='grid message-info-options'>{''.join(options[1:])}</div>"
+        "<button class='button' type='submit' style='justify-self:start'>Save Settings</button></form>"
+        "<script>"
+        "const toggle = document.querySelector('[name=messageinfo-enabled]');"
+        "const options = document.querySelector('.message-info-options');"
+        "function updateOptions() { options.hidden = !toggle.checked; }"
+        "toggle.addEventListener('change', updateOptions); updateOptions();"
+        "</script>"
+    )
+    return page("Polycom Settings", module_body(body), "endpoints", user)
 
 
 def parse_required_integer(value, label):
@@ -290,6 +360,13 @@ def validate_group(value):
     return group
 
 
+def validate_multicast_address(value, kind):
+    if kind == "paging":
+        if not ipaddress.IPv4Address(value).is_multicast:
+            raise ValueError("Enter an IPv4 multicast address.")
+    return value
+
+
 def render_form(form_type, request, conn_factory, page, user):
     ensure_schema(conn_factory)
     if form_type not in forms():
@@ -299,8 +376,14 @@ def render_form(form_type, request, conn_factory, page, user):
     values = {}
     if form_type == "push":
         values = {"ipv4": "", "username": "", "password": "", "unchecked": ""}
-    elif form_type == "ptt":
-        values = {"name": "", "ip": "", "port": "", "group": "1", "codec": DEFAULT_PTT_CODEC}
+    else:
+        table = MULTICAST_TABLES[form_type]
+        label = forms()[form_type]["label"]
+        group_label = GROUP_LABELS[form_type]
+        defaults = {"name": "", "ip": "", "port": "", "group": "1", "codec": DEFAULT_PTT_CODEC}
+        if form_type == "paging":
+            defaults.update(ip="224.0.1.116", port="5001")
+        values = defaults.copy()
 
     if request.method == "POST":
         try:
@@ -327,11 +410,11 @@ def render_form(form_type, request, conn_factory, page, user):
                 codec = normalize_ptt_codec(values["codec"])
                 execute(
                     conn_factory,
-                    f"INSERT INTO `{PTT_TABLE}` (name, ip, port, `group`, codec) VALUES (%s,%s,%s,%s,%s)",
-                    (values["name"], values["ip"], port, group, codec),
+                    f"INSERT INTO `{table}` (name, ip, port, `group`, codec) VALUES (%s,%s,%s,%s,%s)",
+                    (values["name"], validate_multicast_address(values["ip"], form_type), port, group, codec),
                 )
-                message = "Polycom PTT endpoint added."
-                values = {"name": "", "ip": "", "port": "", "group": "1", "codec": DEFAULT_PTT_CODEC}
+                message = f"{label} endpoint added."
+                values = defaults.copy()
         except Exception as exc:
             error = str(exc)
 
@@ -350,9 +433,9 @@ def render_form(form_type, request, conn_factory, page, user):
             f"<div class='row'><label>Name</label><input class='control' name='name' value='{h(values['name'])}' required></div>"
             f"<div class='row'><label>Multicast IP</label><input class='control' name='ip' value='{h(values['ip'])}' placeholder='224.0.1.116' required></div>"
             f"<div class='row'><label>Port</label><input class='control' type='number' name='port' min='1' max='65535' value='{h(values['port'])}' required></div>"
-            f"<div class='row'><label>PTT Group</label><input class='control' type='number' name='group' min='1' max='25' value='{h(values['group'])}' required></div>"
+            f"<div class='row'><label>{group_label}</label><input class='control' type='number' name='group' min='1' max='25' value='{h(values['group'])}' required></div>"
             f"<div class='row'><label>Codec</label>{codec_select(values['codec'])}</div>"
-            "<button class='button' type='submit'>Add Polycom PTT Endpoint</button></form>"
+            f"<button class='button' type='submit'>Add {label} Endpoint</button></form>"
         )
     return page(forms()[form_type]["label"], module_body(body), "endpoints", user)
 
@@ -363,10 +446,13 @@ def render_action(action, endpoint_id, request, conn_factory, page, user):
     error = ""
     row = None
     label = endpoint_id
-    kind = "ptt" if str(endpoint_id).startswith("ptt-") else "push" if str(endpoint_id).startswith("push-") else ""
+    kind, _, identifier = str(endpoint_id).partition("-")
     try:
-        if kind == "ptt":
-            if str(endpoint_id)[4:].strip().lower() in NULL_LIKE_VALUES:
+        if kind in MULTICAST_TABLES:
+            table = MULTICAST_TABLES[kind]
+            endpoint_label = forms()[kind]["label"]
+            group_label = GROUP_LABELS[kind]
+            if kind == "ptt" and identifier.strip().lower() in NULL_LIKE_VALUES:
                 return page(
                     "Endpoints Upgraded",
                     module_body(
@@ -375,21 +461,21 @@ def render_action(action, endpoint_id, request, conn_factory, page, user):
                     "endpoints",
                     user,
                 )
-            row_id = parse_required_integer(str(endpoint_id)[4:], "Endpoint ID")
-            row = query_one(conn_factory, f"SELECT id AS endpoint_id, name, ip, port, `group`, codec FROM `{PTT_TABLE}` WHERE id=%s", (row_id,))
+            row_id = parse_required_integer(identifier, "Endpoint ID")
+            row = query_one(conn_factory, f"SELECT id AS endpoint_id, name, ip, port, `group`, codec FROM `{table}` WHERE id=%s", (row_id,))
             if not row:
                 raise ValueError("Endpoint not found.")
-            label = f"{row.get('name') or 'Polycom PTT'} ({row.get('ip')}:{row.get('port')})"
+            label = f"{row.get('name') or endpoint_label} ({row.get('ip')}:{row.get('port')})"
             if request.method == "POST":
                 if action == "delete":
-                    execute(conn_factory, f"DELETE FROM `{PTT_TABLE}` WHERE id=%s", (row_id,))
-                    return page("Endpoint Deleted", module_body("<script>window.top.location.href='/admin/manage-endpoints'</script><div class='success'>Polycom PTT endpoint deleted.</div>"), "endpoints", user)
+                    execute(conn_factory, f"DELETE FROM `{table}` WHERE id=%s", (row_id,))
+                    return page("Endpoint Deleted", module_body(f"<script>window.top.location.href='/admin/manage-endpoints'</script><div class='success'>{endpoint_label} endpoint deleted.</div>"), "endpoints", user)
                 values = {key: str(request.form.get(key, "") or "").strip() for key in ("name", "ip", "port", "group", "codec")}
                 port = validate_port(values["port"])
                 group = validate_group(values["group"])
                 codec = normalize_ptt_codec(values["codec"])
-                execute(conn_factory, f"UPDATE `{PTT_TABLE}` SET name=%s, ip=%s, port=%s, `group`=%s, codec=%s WHERE id=%s", (values["name"], values["ip"], port, group, codec, row_id))
-                return page("Endpoint Saved", module_body("<script>window.top.location.href='/admin/manage-endpoints'</script><div class='success'>Polycom PTT endpoint updated.</div>"), "endpoints", user)
+                execute(conn_factory, f"UPDATE `{table}` SET name=%s, ip=%s, port=%s, `group`=%s, codec=%s WHERE id=%s", (values["name"], validate_multicast_address(values["ip"], kind), port, group, codec, row_id))
+                return page("Endpoint Saved", module_body(f"<script>window.top.location.href='/admin/manage-endpoints'</script><div class='success'>{endpoint_label} endpoint updated.</div>"), "endpoints", user)
         elif kind == "push":
             ipv4 = str(endpoint_id)[5:]
             lookup = str(request.form.get("_lookup_ipv4", ipv4) or "").strip()
@@ -418,20 +504,20 @@ def render_action(action, endpoint_id, request, conn_factory, page, user):
     if action == "delete":
         body = f"{alert(message, error)}"
         if row:
-            body += f"<div class='warn'>Delete {h(label)}?</div><form method='post'><button class='button danger' type='submit'>Delete Endpoint</button></form>"
+            body += f"<div class='warn'>Delete {h(label)}?</div><form method='post'><button class='button' type='submit'>Delete Endpoint</button></form>"
         return page("Delete Polycom Endpoint", module_body(body), "endpoints", user)
 
     if not row:
         return page("Edit Polycom Endpoint", module_body(alert(message, error)), "endpoints", user)
-    if kind == "ptt":
+    if kind in MULTICAST_TABLES:
         body = (
             f"{alert(message, error)}<form method='post' class='grid'>"
             f"<div class='row'><label>Name</label><input class='control' name='name' value='{h(row.get('name'))}' required></div>"
             f"<div class='row'><label>Multicast IP</label><input class='control' name='ip' value='{h(row.get('ip'))}' required></div>"
             f"<div class='row'><label>Port</label><input class='control' type='number' name='port' min='1' max='65535' value='{h(row.get('port'))}' required></div>"
-            f"<div class='row'><label>PTT Group</label><input class='control' type='number' name='group' min='1' max='25' value='{h(row.get('group'))}' required></div>"
+            f"<div class='row'><label>{group_label}</label><input class='control' type='number' name='group' min='1' max='25' value='{h(row.get('group'))}' required></div>"
             f"<div class='row'><label>Codec</label>{codec_select(row.get('codec') or DEFAULT_PTT_CODEC)}</div>"
-            "<button class='button' type='submit'>Save Polycom PTT Endpoint</button></form>"
+            f"<button class='button' type='submit'>Save {endpoint_label} Endpoint</button></form>"
         )
     else:
         body = (

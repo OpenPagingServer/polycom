@@ -1,12 +1,22 @@
-
 import mimetypes
+
 import os
+import secrets
 import socket
+import struct
+import subprocess
 import threading
+import time
+from collections import OrderedDict
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+try:
+    from broadcasts import read_message_image
+except ImportError:
+    read_message_image = None
 
 BASE_DIR = Path(__file__).resolve().parent
 ROOT_DIR = BASE_DIR.parent.parent
@@ -14,6 +24,14 @@ MODULE_LOG_DIR = Path(os.getenv("OPS_ENDPOINT_MODULE_LOG_DIR", "/var/log/openpag
 LOG_FILE = MODULE_LOG_DIR / "polycom" / "icon_server.log"
 DEBUG = os.getenv("DEBUG", "").strip().lower() == "true"
 ALLOWED_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+
+PHONE_IMAGE_WIDTH = 768
+PHONE_IMAGE_HEIGHT = 432
+MESSAGE_IMAGE_TTL_SECONDS = 600
+MESSAGE_IMAGE_CACHE_SIZE = 128
+MESSAGE_IMAGE_CACHE_BYTES = 16 * 1024 * 1024
+message_images = OrderedDict()
+message_images_lock = threading.Lock()
 
 server = None
 thread = None
@@ -75,9 +93,74 @@ def resolve_icon(name):
     return None
 
 
+class PhoneMessageImage:
+    def __init__(self, data):
+        self.data = data
+        self.expires = time.monotonic() + MESSAGE_IMAGE_TTL_SECONDS
+
+
+def register_message_image(reference):
+    if not reference or read_message_image is None or server is None:
+        return None
+    source = read_message_image(reference, resolve_icon)
+    if source is None:
+        return None
+    data, mime = source
+    decoder = {"image/png": "png", "image/jpeg": "mjpeg", "image/bmp": "bmp"}.get(mime)
+    if decoder is None:
+        return None
+    bmp = render_phone_bmp(data, PHONE_IMAGE_WIDTH, PHONE_IMAGE_HEIGHT, decoder)
+    if len(bmp) < 26 or bmp[:2] != b"BM":
+        return None
+    width, height = struct.unpack_from("<ii", bmp, 18)
+    token = secrets.token_urlsafe(24)
+    with message_images_lock:
+        cached_bytes = sum(len(image.data) for image in message_images.values())
+        while message_images:
+            oldest = next(iter(message_images.values()))
+            if (
+                oldest.expires > time.monotonic()
+                and len(message_images) < MESSAGE_IMAGE_CACHE_SIZE
+                and cached_bytes + len(bmp) <= MESSAGE_IMAGE_CACHE_BYTES
+            ):
+                break
+            message_images.popitem(last=False)
+            cached_bytes -= len(oldest.data)
+        message_images[token] = PhoneMessageImage(bmp)
+    return token, width, abs(height)
+
+
+def render_phone_bmp(data, width, height, decoder=None):
+    scale = (
+        f"scale=w='min(iw,{width})':h='min(ih,{height})'"
+        ":force_original_aspect_ratio=decrease,setsar=1"
+    )
+    input_options = ["-c:v", decoder] if decoder else []
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-v", "error", *input_options, "-i", "pipe:0",
+             "-vf", scale, "-frames:v", "1", "-c:v", "bmp", "-pix_fmt", "bgr24",
+             "-f", "image2pipe", "pipe:1"],
+            input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        debug_log(f"message_image_resize_failed error={exc.__class__.__name__}")
+        return b""
+    return result.stdout
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/image.bmp":
+            token = parse_qs(parsed.query).get("token", [""])[0]
+            with message_images_lock:
+                image = message_images.get(token)
+            if image is None or image.expires <= time.monotonic():
+                self.send_error(404)
+                return
+            self.send_image(image.data, "image/bmp")
+            return
         if parsed.path != "/icon":
             debug_log(f"request path={parsed.path} status=404")
             self.send_error(404)
@@ -95,8 +178,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(500)
             return
         content_type, _ = mimetypes.guess_type(str(icon_path))
+        self.send_image(data, content_type or "application/octet-stream")
+
+    def send_image(self, data, content_type):
         self.send_response(200)
-        self.send_header("Content-Type", content_type or "application/octet-stream")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "public, max-age=300")
         self.end_headers()
@@ -161,6 +247,8 @@ def stop():
     debug_log(f"icon_server stopped port={active_port}")
     server = None
     active_port = None
+    with message_images_lock:
+        message_images.clear()
     os.environ.pop("POLYCOM_ICON_PORT_ACTIVE", None)
     if thread is not None:
         thread.join(timeout=1)

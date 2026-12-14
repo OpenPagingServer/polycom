@@ -128,7 +128,7 @@ def pcm_s16le_48k_stereo_to_ulaw(payload):
 
 
 class _PyAvEncoder:
-    def __init__(self, codec):
+    def __init__(self, codec, frame_ms):
         if av is None:
             raise RuntimeError(
                 f"PyAV is required to encode {codec}; install the OpenPagingServer runtime dependencies."
@@ -149,13 +149,18 @@ class _PyAvEncoder:
         else:
             raise ValueError(f"PyAV encoder is not used for {codec}")
         self.sample_rate = sample_rate
-        self.frame_bytes = CODEC_FRAME_BYTES[codec]
+        self.frame_bytes = CODEC_FRAME_BYTES[codec] * frame_ms // PTT_FRAME_MS
         self.context = av.CodecContext.create(codec_name, "w")
         self.context.sample_rate = sample_rate
         self.context.layout = "mono"
         self.context.format = "s16"
         self.context.bit_rate = bit_rate
         self.context.open()
+        # Keep the anti-aliasing filter state across transport frames.
+        self.resampler = (
+            av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
+            if codec == CODEC_G722 else None
+        )
         self.output = bytearray()
         self.closed = False
 
@@ -171,6 +176,15 @@ class _PyAvEncoder:
     def encode(self, pcm):
         if self.closed:
             return []
+        if self.resampler is not None:
+            samples = len(pcm) // (PCM_SAMPLE_WIDTH * PCM_CHANNELS)
+            frame = av.AudioFrame(format="s16", layout="stereo", samples=samples)
+            frame.sample_rate = PCM_SAMPLE_RATE
+            frame.planes[0].update(pcm)
+            frames = []
+            for mono_frame in self.resampler.resample(frame):
+                frames.extend(self._collect(self.context.encode(mono_frame)))
+            return frames
         samples = len(pcm) // PCM_SAMPLE_WIDTH
         frame = av.AudioFrame(format="s16", layout="mono", samples=samples)
         frame.sample_rate = self.sample_rate
@@ -181,7 +195,11 @@ class _PyAvEncoder:
         if self.closed:
             return []
         self.closed = True
-        frames = self._collect(self.context.encode(None))
+        frames = []
+        if self.resampler is not None:
+            for mono_frame in self.resampler.resample(None):
+                frames.extend(self._collect(self.context.encode(mono_frame)))
+        frames.extend(self._collect(self.context.encode(None)))
         if self.output:
             raise RuntimeError(
                 f"{self.codec} encoder returned an incomplete {len(self.output)}-byte transport frame."
@@ -190,16 +208,17 @@ class _PyAvEncoder:
 
 
 class EndpointPcmToCodecs:
-    """Buffer endpoint audio and emit synchronized 30 ms Poly codec frames."""
+    """Buffer endpoint audio and emit synchronized Poly codec frames."""
 
-    def __init__(self, codecs=None, accept_legacy_ulaw=True):
+    def __init__(self, codecs=None, accept_legacy_ulaw=True, *, frame_ms=PTT_FRAME_MS, input_mode=None):
+        self.pcm_frame_bytes = PTT_PCM_FRAME_BYTES * frame_ms // PTT_FRAME_MS
         requested = codecs or (DEFAULT_CODEC,)
         self.codecs = tuple(dict.fromkeys(normalize_codec(codec) for codec in requested))
         self.accept_legacy_ulaw = bool(accept_legacy_ulaw)
-        self.input_mode = None
+        self.input_mode = input_mode
         self.pending = bytearray()
         self.encoders = {
-            codec: _PyAvEncoder(codec)
+            codec: _PyAvEncoder(codec, frame_ms)
             for codec in self.codecs
             if codec in (CODEC_G722, CODEC_G726QI)
         }
@@ -215,6 +234,9 @@ class EndpointPcmToCodecs:
     def _encode_pcm(self, pcm_frame):
         pcm_by_rate = {}
         for codec in self.codecs:
+            if codec == CODEC_G722:
+                self.frames[codec].extend(self.encoders[codec].encode(pcm_frame))
+                continue
             sample_rate = CODEC_SAMPLE_RATES[codec]
             pcm = pcm_by_rate.get(sample_rate)
             if pcm is None:
@@ -234,7 +256,7 @@ class EndpointPcmToCodecs:
             return []
         # An older endpoint manager delivered one 160-byte PCMU frame per
         # callback. Convert it to the canonical PCM timeline before forming
-        # Poly's 30 ms wire frames.
+        # Poly's wire frames.
         if self.input_mode is None:
             self.input_mode = (
                 "ulaw"
@@ -244,23 +266,23 @@ class EndpointPcmToCodecs:
         if self.input_mode == "ulaw":
             data = _ulaw_to_pcm_s16le_48k_stereo(data)
         self.pending.extend(data)
-        while len(self.pending) >= PTT_PCM_FRAME_BYTES:
-            pcm_frame = bytes(self.pending[:PTT_PCM_FRAME_BYTES])
-            del self.pending[:PTT_PCM_FRAME_BYTES]
+        while len(self.pending) >= self.pcm_frame_bytes:
+            pcm_frame = bytes(self.pending[:self.pcm_frame_bytes])
+            del self.pending[:self.pcm_frame_bytes]
             self._encode_pcm(pcm_frame)
         return self._drain()
 
     def feed_silence(self):
         if self.closed:
             return []
-        self._encode_pcm(bytes(PTT_PCM_FRAME_BYTES))
+        self._encode_pcm(bytes(self.pcm_frame_bytes))
         return self._drain()
 
     def flush(self):
         if self.closed:
             return []
         if self.pending:
-            pcm_frame = bytes(self.pending[:PTT_PCM_FRAME_BYTES]).ljust(PTT_PCM_FRAME_BYTES, b"\x00")
+            pcm_frame = bytes(self.pending[:self.pcm_frame_bytes]).ljust(self.pcm_frame_bytes, b"\x00")
             self.pending.clear()
             self._encode_pcm(pcm_frame)
         for codec, encoder in self.encoders.items():
